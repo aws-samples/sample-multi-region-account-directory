@@ -15,6 +15,15 @@ Parameters:
 Resources:
   EmailHmacKey:
     Type: AWS::KMS::Key
+    Metadata:
+      cfn_nag:
+        rules_to_suppress:
+          - id: F19
+            reason: AWS KMS does not support automatic or on-demand rotation for HMAC keys. A new key changes every directory key and needs a migration by key_ver.
+      checkov:
+        skip:
+          - id: CKV_AWS_7
+            comment: AWS KMS does not support automatic or on-demand rotation for HMAC keys. A new key changes every directory key and needs a migration by key_ver.
     Properties:
       Description: !Sub ${Prefix}-poc multi-Region HMAC key that turns a normalized email into the directory key
       KeySpec: HMAC_256

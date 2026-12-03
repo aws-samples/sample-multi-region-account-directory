@@ -117,6 +117,11 @@ Resources:
   # Only one request shape gets through: GET on the lookup path, within the rate limit.
   EdgeAcl:
     Type: AWS::WAFv2::WebACL
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_192
+            comment: The origins are Python Lambda functions; nothing behind this web ACL uses Log4j. The web ACL lets through GET requests to one path only.
     Properties:
       Name: !Sub ${Prefix}-edge-acl
       Scope: CLOUDFRONT
@@ -207,6 +212,13 @@ Resources:
 
   Distribution:
     Type: AWS::CloudFront::Distribution
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_174
+            comment: The distribution uses the default *.cloudfront.net certificate, for which CloudFront fixes the security policy (TLSv1); a higher minimum needs an own domain name and certificate, which a sample cannot bring. Listed in the README under Security notes.
+          - id: CKV_AWS_86
+            comment: Standard logging needs a destination that the sample would have to create and empty on deletion. Blocked requests are logged by AWS WAF. Listed in the README under Security notes.
     Properties:
       DistributionConfig:
         Comment: !Sub ${Prefix}-poc account lookup entry

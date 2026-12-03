@@ -53,7 +53,9 @@ def _replica_is_current():
     latest = _beat(True)
     if _beat(False) >= latest:
         return True
-    time.sleep(0.3)  # the heartbeat may have been written a moment ago; give replication a beat
+    # Deliberate wait, not a leftover: the heartbeat may have been written a moment ago, so give
+    # replication a moment before the second local read decides whether this replica is behind.
+    time.sleep(0.3)  # nosemgrep
     return _beat(False) >= latest
 
 

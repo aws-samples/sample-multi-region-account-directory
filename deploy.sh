@@ -39,7 +39,7 @@ fi
 PROJECT="$PREFIX-poc"
 
 ACCT=$(aws sts get-caller-identity --query Account --output text)
-REGION_LIST=$(IFS=,; echo "${REGIONS[*]}")
+REGION_LIST=$(printf '%s,' "${REGIONS[@]}"); REGION_LIST=${REGION_LIST%,}
 out() { aws cloudformation describe-stacks --region "$1" --stack-name "$2" \
   --query "Stacks[0].Outputs[?OutputKey=='$3'].OutputValue" --output text 2>/dev/null || true; }
 
@@ -64,7 +64,7 @@ DIRECTORY_ROLE=$(out "$PRIMARY" "$PREFIX-global" DirectoryRoleArn)
 echo "== package code"
 mkdir -p build && rm -f build/code.zip
 (cd src && zip -qr -X ../build/code.zip . -x '__pycache__/*')
-HASH=$(cat src/*.py | sha256sum | cut -c1-12)
+HASH=$(sha256sum src/*.py | sha256sum | cut -c1-12)
 
 # The bucket that holds the Lambda package: private, encrypted, reachable over TLS only.
 prepare_bucket() {  # $1 = bucket, $2 = Region

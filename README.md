@@ -449,6 +449,10 @@ the same scripts let you repeat the measurements on your own deployment.
   the table, and `dynamodb:InjectError` cannot be limited to one table. Remove the role
   from `infra/global.yaml` if you do not run that test. The KMS key policy delegates
   access control to IAM in the account.
+- **Key rotation.** AWS KMS does not rotate HMAC keys, neither automatically nor on
+  demand. Replacing the key changes the directory key of every address; each record
+  stores `key_ver` so that such a migration is possible, but the sample does not
+  implement one.
 - **Test aids.** The `debug` block of the internal API and the options `_fire_at_ms`
   and `_probe_now` (direct invocation only) are for the measurements; remove them for
   production use.

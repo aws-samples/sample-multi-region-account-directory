@@ -231,6 +231,13 @@ Resources:
 
   ApiStage:
     Type: AWS::ApiGateway::Stage
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_76
+            comment: Access logging needs the account-level API Gateway CloudWatch role in each Region; a sample must not overwrite that account setting. Listed in the README under Security notes as something to turn on for production.
+          - id: CKV_AWS_73
+            comment: X-Ray tracing adds a billed trace to every call and is left to the adopter. Listed in the README under Security notes.
     Properties:
       RestApiId: !Ref Api
       DeploymentId: !Ref ApiDeployment
