@@ -1,0 +1,136 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Account directory sample - global resources (multi-Region HMAC key, Lambda roles, fault-injection role)
+
+Parameters:
+  Prefix:
+    Type: String
+    Default: gad
+    AllowedPattern: '^[a-z][a-z0-9-]{1,15}$'
+    Description: >-
+      Name prefix of every resource of this deployment (stacks, roles, functions, table,
+      key alias). Use a different prefix to deploy a second copy in the same account.
+
+Resources:
+  EmailHmacKey:
+    Type: AWS::KMS::Key
+    Properties:
+      Description: !Sub ${Prefix}-poc multi-Region HMAC key that turns a normalized email into the directory key
+      KeySpec: HMAC_256
+      KeyUsage: GENERATE_VERIFY_MAC
+      MultiRegion: true
+      PendingWindowInDays: 7
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DelegateToIam
+            Effect: Allow
+            Principal:
+              AWS: !Sub arn:aws:iam::${AWS::AccountId}:root
+            Action: kms:*
+            Resource: '*'
+
+  EmailHmacKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub alias/${Prefix}-email-hmac
+      TargetKeyId: !Ref EmailHmacKey
+
+  LookupRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${Prefix}-lookup-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: read-directory
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: dynamodb:GetItem
+                Resource: !Sub arn:aws:dynamodb:*:${AWS::AccountId}:table/${Prefix}-account-directory
+              - Effect: Allow
+                Action: kms:GenerateMac
+                Resource: !Sub arn:aws:kms:*:${AWS::AccountId}:key/${EmailHmacKey}
+
+  DirectoryRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${Prefix}-directory-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: write-directory
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                Resource: !Sub arn:aws:dynamodb:*:${AWS::AccountId}:table/${Prefix}-account-directory
+              - Effect: Allow
+                Action: kms:GenerateMac
+                Resource: !Sub arn:aws:kms:*:${AWS::AccountId}:key/${EmailHmacKey}
+
+  FisRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${Prefix}-fis-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: fis.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: pause-directory-replication
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:PutResourcePolicy
+                  - dynamodb:DeleteResourcePolicy
+                  - dynamodb:GetResourcePolicy
+                  - dynamodb:DescribeTable
+                Resource: !Sub arn:aws:dynamodb:*:${AWS::AccountId}:table/${Prefix}-account-directory
+              # InjectError (needed for MRSC tables) cannot be scoped to a table ARN.
+              - Effect: Allow
+                Action:
+                  - dynamodb:InjectError
+                  - tag:GetResources
+                Resource: '*'
+
+Outputs:
+  KeyId:
+    Value: !Ref EmailHmacKey
+  KeyArn:
+    Value: !GetAtt EmailHmacKey.Arn
+  TableName:
+    Value: !Sub ${Prefix}-account-directory
+  LookupRoleArn:
+    Value: !GetAtt LookupRole.Arn
+  DirectoryRoleArn:
+    Value: !GetAtt DirectoryRole.Arn
+  FisRoleArn:
+    Value: !GetAtt FisRole.Arn

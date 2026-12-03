@@ -1,0 +1,277 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Account directory sample - the only public entry: one CloudFront distribution
+  that sends each lookup to the nearest Region and fails over to the next one.
+  Deploy in us-east-1.
+
+Parameters:
+  Prefix:
+    Type: String
+    Default: gad
+    AllowedPattern: '^[a-z][a-z0-9-]{1,15}$'
+    Description: >-
+      Name prefix of every resource of this deployment (stacks, roles, functions, table,
+      key alias). Use a different prefix to deploy a second copy in the same account.
+  Regions:
+    Type: CommaDelimitedList
+    Description: The three directory Regions
+  OriginDomains:
+    Type: CommaDelimitedList
+    Description: Host names of the lookup function URLs, in the same order as Regions
+  RateLimit:
+    Type: Number
+    Default: 100
+    Description: Lookups per source IP per 60 seconds
+
+Resources:
+  # CloudFront signs every origin request; the function URLs refuse unsigned requests, and
+  # their resource policy names this distribution only.
+  LookupOac:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub ${Prefix}-lookup-oac
+        Description: Signs requests to the regional lookup function URLs
+        OriginAccessControlOriginType: lambda
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  # Forward only what the lookup needs; the viewer coordinates are also what the
+  # routing function reads.
+  LookupOriginRequestPolicy:
+    Type: AWS::CloudFront::OriginRequestPolicy
+    Properties:
+      OriginRequestPolicyConfig:
+        Name: !Sub ${Prefix}-lookup-origin-request
+        Comment: Lookup header and viewer location; no cookies, no query strings, no Host
+        CookiesConfig:
+          CookieBehavior: none
+        QueryStringsConfig:
+          QueryStringBehavior: none
+        HeadersConfig:
+          HeaderBehavior: whitelist
+          Headers:
+            - x-lookup-email
+            - CloudFront-Viewer-Latitude
+            - CloudFront-Viewer-Longitude
+            - CloudFront-Viewer-Country
+
+  # Picks the two nearest Regions for each request: the nearest one answers, and
+  # CloudFront retries the next one when the nearest answers 5xx.
+  RoutingFunction:
+    Type: AWS::CloudFront::Function
+    Properties:
+      Name: !Sub ${Prefix}-nearest-region
+      AutoPublish: true
+      FunctionConfig:
+        Comment: Route each lookup to the nearest Region, with failover to the next
+        Runtime: cloudfront-js-2.0
+      FunctionCode: !Sub
+        - |
+          import cf from 'cloudfront';
+
+          // Origin IDs are the Region names.
+          var REGIONS = ['${R0}', '${R1}', '${R2}'];
+
+          // Approximate locations of AWS Regions, used only to rank them by distance.
+          var COORDS = {
+            'us-east-1': [38.9, -77.4], 'us-east-2': [40.0, -83.0], 'us-west-1': [37.4, -121.9],
+            'us-west-2': [45.8, -119.7], 'ca-central-1': [45.5, -73.6], 'sa-east-1': [-23.5, -46.6],
+            'eu-west-1': [53.3, -6.3], 'eu-west-2': [51.5, -0.1], 'eu-west-3': [48.9, 2.4],
+            'eu-central-1': [50.1, 8.7], 'eu-north-1': [59.3, 18.1], 'eu-south-2': [40.4, -3.7],
+            'ap-northeast-1': [35.7, 139.7], 'ap-northeast-2': [37.6, 127.0], 'ap-northeast-3': [34.7, 135.5],
+            'ap-south-1': [19.1, 72.9], 'ap-southeast-1': [1.3, 103.8], 'ap-southeast-2': [-33.9, 151.2]
+          };
+
+          function distance(lat1, lon1, lat2, lon2) {
+            var rad = Math.PI / 180;
+            var a = Math.sin((lat2 - lat1) * rad / 2), b = Math.sin((lon2 - lon1) * rad / 2);
+            var h = a * a + Math.cos(lat1 * rad) * Math.cos(lat2 * rad) * b * b;
+            return 2 * Math.asin(Math.sqrt(h));
+          }
+
+          function handler(event) {
+            var headers = event.request.headers;
+            var order = REGIONS.slice();
+            var lat = headers['cloudfront-viewer-latitude'], lon = headers['cloudfront-viewer-longitude'];
+            if (lat && lon) {
+              var la = parseFloat(lat.value), lo = parseFloat(lon.value);
+              if (!isNaN(la) && !isNaN(lo)) {
+                order.sort(function (x, y) {
+                  return distance(la, lo, COORDS[x][0], COORDS[x][1]) - distance(la, lo, COORDS[y][0], COORDS[y][1]);
+                });
+              }
+            }
+            cf.createRequestOriginGroup({
+              originIds: [{ originId: order[0] }, { originId: order[1] }],
+              failoverCriteria: { statusCodes: [500, 502, 503, 504] }
+            });
+            return event.request;
+          }
+        - R0: !Select [0, !Ref Regions]
+          R1: !Select [1, !Ref Regions]
+          R2: !Select [2, !Ref Regions]
+
+  # Only one request shape gets through: GET on the lookup path, within the rate limit.
+  EdgeAcl:
+    Type: AWS::WAFv2::WebACL
+    Properties:
+      Name: !Sub ${Prefix}-edge-acl
+      Scope: CLOUDFRONT
+      DefaultAction:
+        Allow: {}
+      VisibilityConfig:
+        SampledRequestsEnabled: false
+        CloudWatchMetricsEnabled: true
+        MetricName: !Sub ${Prefix}-edge-acl
+      Rules:
+        - Name: only-lookup-path
+          Priority: 0
+          Action:
+            Block: {}
+          VisibilityConfig:
+            SampledRequestsEnabled: false
+            CloudWatchMetricsEnabled: true
+            MetricName: !Sub ${Prefix}-edge-other-path
+          Statement:
+            NotStatement:
+              Statement:
+                ByteMatchStatement:
+                  SearchString: /api/v1/account/lookup
+                  FieldToMatch:
+                    UriPath: {}
+                  TextTransformations:
+                    - Priority: 0
+                      Type: NONE
+                  PositionalConstraint: EXACTLY
+        - Name: only-get
+          Priority: 1
+          Action:
+            Block: {}
+          VisibilityConfig:
+            SampledRequestsEnabled: false
+            CloudWatchMetricsEnabled: true
+            MetricName: !Sub ${Prefix}-edge-other-method
+          Statement:
+            NotStatement:
+              Statement:
+                ByteMatchStatement:
+                  SearchString: GET
+                  FieldToMatch:
+                    Method: {}
+                  TextTransformations:
+                    - Priority: 0
+                      Type: NONE
+                  PositionalConstraint: EXACTLY
+        - Name: lookup-rate-limit
+          Priority: 2
+          Action:
+            Block: {}
+          VisibilityConfig:
+            SampledRequestsEnabled: false
+            CloudWatchMetricsEnabled: true
+            MetricName: !Sub ${Prefix}-edge-rate
+          Statement:
+            RateBasedStatement:
+              Limit: !Ref RateLimit
+              EvaluationWindowSec: 60
+              AggregateKeyType: IP
+
+  # Log what the web ACL blocks (other paths and methods, sources over the rate limit).
+  # Allowed lookups are not logged, and the header that carries the email is redacted.
+  EdgeAclLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub aws-waf-logs-${Prefix}-edge   # AWS WAF requires the aws-waf-logs- prefix
+      RetentionInDays: 30
+
+  EdgeAclLogging:
+    Type: AWS::WAFv2::LoggingConfiguration
+    Properties:
+      ResourceArn: !GetAtt EdgeAcl.Arn
+      LogDestinationConfigs:
+        - !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${EdgeAclLogGroup}
+      RedactedFields:
+        - SingleHeader:
+            Name: x-lookup-email
+      LoggingFilter:
+        DefaultBehavior: DROP
+        Filters:
+          - Behavior: KEEP
+            Requirement: MEETS_ANY
+            Conditions:
+              - ActionCondition:
+                  Action: BLOCK
+
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Comment: !Sub ${Prefix}-poc account lookup entry
+        Enabled: true
+        HttpVersion: http2and3
+        IPV6Enabled: true
+        PriceClass: PriceClass_All
+        WebACLId: !GetAtt EdgeAcl.Arn
+        Origins:
+          - Id: !Select [0, !Ref Regions]
+            DomainName: !Select [0, !Ref OriginDomains]
+            OriginAccessControlId: !Ref LookupOac
+            ConnectionAttempts: 1
+            ConnectionTimeout: 3
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols: [TLSv1.2]
+              OriginReadTimeout: 10
+          - Id: !Select [1, !Ref Regions]
+            DomainName: !Select [1, !Ref OriginDomains]
+            OriginAccessControlId: !Ref LookupOac
+            ConnectionAttempts: 1
+            ConnectionTimeout: 3
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols: [TLSv1.2]
+              OriginReadTimeout: 10
+          - Id: !Select [2, !Ref Regions]
+            DomainName: !Select [2, !Ref OriginDomains]
+            OriginAccessControlId: !Ref LookupOac
+            ConnectionAttempts: 1
+            ConnectionTimeout: 3
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols: [TLSv1.2]
+              OriginReadTimeout: 10
+        # The cache behavior points at this group; the routing function replaces its
+        # members per request with the two Regions nearest to the viewer.
+        OriginGroups:
+          Quantity: 1
+          Items:
+            - Id: nearest-with-failover
+              Members:
+                Quantity: 2
+                Items:
+                  - OriginId: !Select [0, !Ref Regions]
+                  - OriginId: !Select [1, !Ref Regions]
+              FailoverCriteria:
+                StatusCodes:
+                  Quantity: 4
+                  Items: [500, 502, 503, 504]
+        DefaultCacheBehavior:
+          TargetOriginId: nearest-with-failover
+          ViewerProtocolPolicy: https-only
+          AllowedMethods: [GET, HEAD, OPTIONS]
+          CachedMethods: [GET, HEAD, OPTIONS]
+          Compress: false
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad   # managed policy CachingDisabled
+          OriginRequestPolicyId: !Ref LookupOriginRequestPolicy
+          FunctionAssociations:
+            - EventType: viewer-request
+              FunctionARN: !GetAtt RoutingFunction.FunctionMetadata.FunctionARN
+
+Outputs:
+  LookupUrl:
+    Value: !Sub https://${Distribution.DomainName}
+  DistributionId:
+    Value: !Ref Distribution

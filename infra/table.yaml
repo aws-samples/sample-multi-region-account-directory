@@ -1,0 +1,56 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Account directory sample - the directory table (DynamoDB global table, multi-Region strong consistency)
+
+Parameters:
+  Prefix:
+    Type: String
+    Default: gad
+    AllowedPattern: '^[a-z][a-z0-9-]{1,15}$'
+    Description: >-
+      Name prefix of every resource of this deployment (stacks, roles, functions, table,
+      key alias). Use a different prefix to deploy a second copy in the same account.
+  ReplicaRegionA:
+    Type: String
+    Default: eu-west-1
+  ReplicaRegionB:
+    Type: String
+    Default: ap-northeast-1
+
+Resources:
+  DirectoryTable:
+    Type: AWS::DynamoDB::GlobalTable
+    Properties:
+      TableName: !Sub ${Prefix}-account-directory
+      BillingMode: PAY_PER_REQUEST
+      MultiRegionConsistency: STRONG
+      AttributeDefinitions:
+        - AttributeName: email_key
+          AttributeType: S
+      KeySchema:
+        - AttributeName: email_key
+          KeyType: HASH
+      Replicas:
+        - Region: !Ref AWS::Region
+          PointInTimeRecoverySpecification:
+            PointInTimeRecoveryEnabled: true
+          Tags:
+            - Key: Project
+              Value: !Sub ${Prefix}-poc
+        - Region: !Ref ReplicaRegionA
+          PointInTimeRecoverySpecification:
+            PointInTimeRecoveryEnabled: true
+          Tags:
+            - Key: Project
+              Value: !Sub ${Prefix}-poc
+        - Region: !Ref ReplicaRegionB
+          PointInTimeRecoverySpecification:
+            PointInTimeRecoveryEnabled: true
+          Tags:
+            - Key: Project
+              Value: !Sub ${Prefix}-poc
+
+Outputs:
+  TableName:
+    Value: !Ref DirectoryTable

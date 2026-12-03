@@ -1,0 +1,260 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Account directory sample - per-Region directory service: the lookup function
+  behind an IAM-only function URL (called by CloudFront), and the directory function
+  behind IAM-authorized API Gateway routes (called by this Region's backend)
+
+Parameters:
+  Prefix:
+    Type: String
+    Default: gad
+    AllowedPattern: '^[a-z][a-z0-9-]{1,15}$'
+    Description: >-
+      Name prefix of every resource of this deployment (stacks, roles, functions, table,
+      key alias). Use a different prefix to deploy a second copy in the same account.
+  IsPrimaryRegion:
+    Type: String
+    AllowedValues: ['true', 'false']
+  PrimaryKeyArn:
+    Type: String
+  KeyId:
+    Type: String
+  TableName:
+    Type: String
+  LookupRoleArn:
+    Type: String
+  DirectoryRoleArn:
+    Type: String
+  DirectoryRegions:
+    Type: String
+    Description: Comma-separated, same order in every Region
+  CodeBucket:
+    Type: String
+  CodeKey:
+    Type: String
+  DistributionId:
+    Type: String
+    Default: ''
+    Description: >-
+      CloudFront distribution allowed to call the lookup function URL. Empty on the
+      first deployment, before the distribution exists; no anonymous caller can use the URL then.
+
+Conditions:
+  NotPrimary: !Equals [!Ref IsPrimaryRegion, 'false']
+  HasDistribution: !Not [!Equals [!Ref DistributionId, '']]
+
+Resources:
+  HmacReplicaKey:
+    Type: AWS::KMS::ReplicaKey
+    Condition: NotPrimary
+    Properties:
+      Description: !Sub ${Prefix}-poc replica of the email HMAC key
+      PrimaryKeyArn: !Ref PrimaryKeyArn
+      PendingWindowInDays: 7
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DelegateToIam
+            Effect: Allow
+            Principal:
+              AWS: !Sub arn:aws:iam::${AWS::AccountId}:root
+            Action: kms:*
+            Resource: '*'
+
+  # ---------------------------------------------------------------- lookup (public path, via CloudFront only)
+  # The functions' log groups, created here so that they have a retention period and are
+  # deleted with the stack.
+  LookupLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${Prefix}-lookup
+      RetentionInDays: 30
+
+  LookupFn:
+    Type: AWS::Lambda::Function
+    DependsOn: LookupLogGroup
+    Properties:
+      FunctionName: !Sub ${Prefix}-lookup
+      Runtime: python3.13
+      Handler: lookup.handler
+      Role: !Ref LookupRoleArn
+      Timeout: 8
+      MemorySize: 512
+      Code:
+        S3Bucket: !Ref CodeBucket
+        S3Key: !Ref CodeKey
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref TableName
+          HMAC_KEY_ID: !Ref KeyId
+          DIRECTORY_REGIONS: !Ref DirectoryRegions
+
+  # AuthType AWS_IAM: the URL refuses unsigned requests. The two permissions below add the
+  # one CloudFront distribution (origin access control) to the function's resource policy;
+  # IAM principals of this account with Lambda invoke permission can call it as well.
+  LookupUrl:
+    Type: AWS::Lambda::Url
+    Properties:
+      TargetFunctionArn: !GetAtt LookupFn.Arn
+      AuthType: AWS_IAM
+
+  LookupUrlPermission:
+    Type: AWS::Lambda::Permission
+    Condition: HasDistribution
+    Properties:
+      FunctionName: !Ref LookupFn
+      Action: lambda:InvokeFunctionUrl
+      Principal: cloudfront.amazonaws.com
+      SourceArn: !Sub arn:aws:cloudfront::${AWS::AccountId}:distribution/${DistributionId}
+      FunctionUrlAuthType: AWS_IAM
+
+  LookupInvokeViaUrlPermission:
+    Type: AWS::Lambda::Permission
+    Condition: HasDistribution
+    Properties:
+      FunctionName: !Ref LookupFn
+      Action: lambda:InvokeFunction
+      Principal: cloudfront.amazonaws.com
+      SourceArn: !Sub arn:aws:cloudfront::${AWS::AccountId}:distribution/${DistributionId}
+      InvokedViaFunctionUrl: true
+
+  # ---------------------------------------------------------------- directory (internal path, IAM)
+  DirectoryLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${Prefix}-directory
+      RetentionInDays: 30
+
+  DirectoryFn:
+    Type: AWS::Lambda::Function
+    DependsOn: DirectoryLogGroup
+    Properties:
+      FunctionName: !Sub ${Prefix}-directory
+      Runtime: python3.13
+      Handler: directory.handler
+      Role: !Ref DirectoryRoleArn
+      Timeout: 20
+      MemorySize: 512
+      Code:
+        S3Bucket: !Ref CodeBucket
+        S3Key: !Ref CodeKey
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref TableName
+          HMAC_KEY_ID: !Ref KeyId
+          DIRECTORY_REGIONS: !Ref DirectoryRegions
+
+  HeartbeatLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${Prefix}-heartbeat
+      RetentionInDays: 30
+
+  # Writes the heartbeat marker that the lookup function's health probe compares against.
+  HeartbeatFn:
+    Type: AWS::Lambda::Function
+    DependsOn: HeartbeatLogGroup
+    Properties:
+      FunctionName: !Sub ${Prefix}-heartbeat
+      Runtime: python3.13
+      Handler: heartbeat.handler
+      Role: !Ref DirectoryRoleArn
+      Timeout: 15
+      MemorySize: 256
+      Code:
+        S3Bucket: !Ref CodeBucket
+        S3Key: !Ref CodeKey
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref TableName
+          HMAC_KEY_ID: !Ref KeyId
+          DIRECTORY_REGIONS: !Ref DirectoryRegions
+
+  HeartbeatSchedule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Write the directory heartbeat marker every minute
+      ScheduleExpression: rate(1 minute)
+      Targets:
+        - Arn: !GetAtt HeartbeatFn.Arn
+          Id: heartbeat
+
+  HeartbeatInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref HeartbeatFn
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt HeartbeatSchedule.Arn
+
+  # Every route on this API requires an IAM signature; there is no anonymous route.
+  Api:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: !Sub ${Prefix}-directory
+      EndpointConfiguration:
+        Types: [REGIONAL]
+      Body:
+        openapi: 3.0.1
+        info:
+          title: !Sub ${Prefix}-directory
+          version: '1.1'
+        paths:
+          /internal/v1/directory/{op}:
+            post:
+              parameters:
+                - name: op
+                  in: path
+                  required: true
+                  schema:
+                    type: string
+              security:
+                - sigv4: []
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                uri: !Sub arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${DirectoryFn.Arn}/invocations
+        components:
+          securitySchemes:
+            sigv4:
+              type: apiKey
+              name: Authorization
+              in: header
+              x-amazon-apigateway-authtype: awsSigv4
+
+  ApiDeployment:
+    Type: AWS::ApiGateway::Deployment
+    Properties:
+      RestApiId: !Ref Api
+
+  ApiStage:
+    Type: AWS::ApiGateway::Stage
+    Properties:
+      RestApiId: !Ref Api
+      DeploymentId: !Ref ApiDeployment
+      StageName: poc
+      MethodSettings:
+        - ResourcePath: '/*'
+          HttpMethod: '*'
+          ThrottlingRateLimit: 200
+          ThrottlingBurstLimit: 200
+
+  DirectoryInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref DirectoryFn
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${Api}/*/POST/internal/v1/directory/*
+
+Outputs:
+  ApiUrl:
+    Description: Regional endpoint for this Region's backend; every route needs an IAM signature
+    Value: !Sub https://${Api}.execute-api.${AWS::Region}.amazonaws.com/poc
+  ApiId:
+    Value: !Ref Api
+  LookupUrlDomain:
+    Description: Host name of the lookup function URL, used as a CloudFront origin
+    Value: !Select [2, !Split ['/', !GetAtt LookupUrl.FunctionUrl]]

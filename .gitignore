@@ -1,0 +1,21 @@
+# written by deploy.sh: the Lambda package and the endpoints of your own deployment
+build/
+outputs.json
+*.zip
+
+# results of your own test runs (tests write to results/<GAD_RESULTS>/, default results/local/)
+results/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# credentials and local settings
+.env
+.env.*
+*.pem
+*.key
+.aws/
+credentials
