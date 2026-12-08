@@ -4,12 +4,15 @@
 #
 # Deploy the account directory sample.
 #
-#   ./deploy.sh [--prefix NAME] [--rate-limit N]
+#   ./deploy.sh [--prefix NAME] [--rate-limit N] [--fault-injection-role]
 #
 #   --prefix NAME    name prefix of every stack and resource (default: gad). A second
 #                    copy with another prefix can run beside the first in one account.
 #   --rate-limit N   lookups allowed per source IP per 60 seconds at the public entry
 #                    (default: 100)
+#   --fault-injection-role
+#                    also create the role that tests/failover_test.py gives to AWS FIS
+#                    (not created by default; run ./deploy.sh without it to remove it)
 #
 # Creates, in order: the directory table and the key/roles stacks in the primary Region,
 # one regional stack per Region, and the CloudFront entry in us-east-1. The CloudFront
@@ -24,10 +27,12 @@ REGIONS=(us-west-2 eu-west-1 ap-northeast-1)
 EDGE_REGION=us-east-1
 PREFIX=gad
 RATE_LIMIT=100
+FAULT_ROLE=false
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --prefix) PREFIX="$2"; shift ;;
     --rate-limit) RATE_LIMIT="$2"; shift ;;
+    --fault-injection-role) FAULT_ROLE=true ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
   shift
@@ -52,7 +57,7 @@ aws cloudformation deploy --region "$PRIMARY" --stack-name "$PREFIX-table" \
 echo "== key and roles ($PRIMARY)"
 aws cloudformation deploy --region "$PRIMARY" --stack-name "$PREFIX-global" \
   --template-file infra/global.yaml --capabilities CAPABILITY_NAMED_IAM \
-  --parameter-overrides "Prefix=$PREFIX" \
+  --parameter-overrides "Prefix=$PREFIX" "FaultInjectionRole=$FAULT_ROLE" \
   --tags "Project=$PROJECT" --no-fail-on-empty-changeset
 
 KEY_ID=$(out "$PRIMARY" "$PREFIX-global" KeyId)

@@ -14,7 +14,7 @@ global table with multi-Region strong consistency (MRSC). A conditional write on
 table decides which Region gets an e-mail address. A public lookup, served through one
 Amazon CloudFront distribution, tells the app where to log in.
 
-![Architecture](docs/architecture.png)
+![Architecture diagram: an app sends its lookup to one Amazon CloudFront distribution protected by AWS WAF; a CloudFront Function picks the nearest of three Regions and fails over to the second nearest; in each Region a lookup Lambda function behind a function URL and a directory Lambda function behind Amazon API Gateway read and write one Amazon DynamoDB global table with multi-Region strong consistency, and compute the e-mail HMAC with a multi-Region AWS KMS key; the regional backends call the directory API with IAM authorization.](docs/architecture.png)
 
 > **This is sample code, not a production-ready solution.** It shows one way to build
 > the pattern and comes with a summary of what a test deployment showed. It has not been
@@ -42,8 +42,8 @@ Amazon CloudFront distribution, tells the app where to log in.
 
 It does:
 
-- guarantee that an e-mail address is held by at most one account worldwide, also when
-  several Regions try to register it at the same moment;
+- keep an e-mail address to at most one account worldwide, also when several Regions
+  try to register it at the same moment;
 - record the home Region of every account and answer "which Region does this e-mail
   address belong to" to an app that is not logged in yet;
 - keep the e-mail address blocked while an account is being created or deleted, so that
@@ -173,6 +173,7 @@ script on your own deployment for current numbers.
 ./deploy.sh                      # prefix "gad", 100 lookups per source IP per minute
 ./deploy.sh --rate-limit 300     # another rate limit at the public entry
 ./deploy.sh --prefix demo2       # a second copy beside the first, in the same account
+./deploy.sh --fault-injection-role   # also create the AWS FIS role that failover_test.py needs
 ```
 
 `deploy.sh` creates, with AWS CloudFormation:
@@ -180,7 +181,7 @@ script on your own deployment for current numbers.
 | Stack | Region | Template | Content |
 |---|---|---|---|
 | `<prefix>-table` | us-west-2 | [`infra/table.yaml`](infra/table.yaml) | The global table and its three replicas, point-in-time recovery on |
-| `<prefix>-global` | us-west-2 | [`infra/global.yaml`](infra/global.yaml) | Multi-Region HMAC key, the two Lambda roles, the role for the fault-injection test |
+| `<prefix>-global` | us-west-2 | [`infra/global.yaml`](infra/global.yaml) | Multi-Region HMAC key, the two Lambda roles, and with `--fault-injection-role` the role for the fault-injection test |
 | `<prefix>-regional` | each of the three | [`infra/regional.yaml`](infra/regional.yaml) | Key replica (in the two Regions other than us-west-2), the three functions and their log groups, the heartbeat schedule, function URL, internal API |
 | `<prefix>-edge` | us-east-1 | [`infra/edge.yaml`](infra/edge.yaml) | CloudFront distribution, routing function, web ACL and its log group |
 
@@ -367,10 +368,13 @@ Notes:
 - `waf_test.py` gets the IP address of the test machine blocked at the entry until its
   request rate has dropped below the limit again.
 - `failover_test.py` cuts one Region off from the table for the given number of minutes
-  (default 8). It uses the role `<prefix>-fis-role`.
-- `geo_test.py` creates and deletes a Lambda function in nine Regions and runs it with
-  the role `<prefix>-lookup-role`. It tries to remove the log groups of those functions at
-  the end; one that appears later stays behind, empty.
+  (default 8). It uses the role `<prefix>-fis-role`, which is not created by default:
+  run `./deploy.sh --fault-injection-role` first and `./deploy.sh` afterwards to remove
+  the role again.
+- `geo_test.py` creates a role that may only write logs (`<prefix>-geo-probe-…`), creates
+  a Lambda function with it in nine Regions, and deletes the functions and the role
+  again; the caller needs the IAM permissions for that. It tries to remove the log groups
+  of those functions at the end; one that appears later stays behind, empty.
 - The functions accept two options on direct invocation only (`lambda:InvokeFunction`),
   never through the entry or the API: `_fire_at_ms` starts the DynamoDB call at an agreed
   time so that several Regions can be made to act at the same instant, and `_probe_now`
@@ -421,6 +425,9 @@ the same scripts let you repeat the measurements on your own deployment.
 
 ## Security notes
 
+Security of what you deploy from this sample is shared between AWS and you; see the
+[shared responsibility model](https://aws.amazon.com/compliance/shared-responsibility-model/).
+
 - **Public surface.** Only the CloudFront distribution is reachable without AWS
   credentials. The lookup function URLs use `AWS_IAM` and permit the one distribution
   (origin access control); the regional API has no anonymous route.
@@ -445,9 +452,10 @@ the same scripts let you repeat the measurements on your own deployment.
 - **Web ACL.** It contains the three rules this design needs and no managed rule
   groups.
 - **IAM.** The roles are scoped to the table and the key. The role
-  `<prefix>-fis-role` exists only for `failover_test.py`; it can pause replication of
-  the table, and `dynamodb:InjectError` cannot be limited to one table. Remove the role
-  from `infra/global.yaml` if you do not run that test. The KMS key policy delegates
+  `<prefix>-fis-role` exists only for `failover_test.py` and only when the sample is
+  deployed with `--fault-injection-role`. It can pause replication of the table, and
+  `dynamodb:InjectError` cannot be limited to one table; only AWS FIS experiments of the
+  same account can assume it. The KMS key policy delegates
   access control to IAM in the account.
 - **Key rotation.** AWS KMS does not rotate HMAC keys, neither automatically nor on
   demand. Replacing the key changes the directory key of every address; each record
@@ -470,7 +478,7 @@ To report a security issue, see [CONTRIBUTING.md](CONTRIBUTING.md#security-issue
 
 This deletes the stacks, the table **with every record in it**, the log
 groups and the artifact buckets. The KMS key and its replicas enter a 7-day
-pending-deletion window. Lambda functions that
+pending-deletion window. Lambda functions and the role that
 `geo_test.py` could not delete (named `<prefix>-geo-probe-…`), their log groups
 (`/aws/lambda/<prefix>-geo-probe-…`) and FIS experiment
 templates of an interrupted `failover_test.py` have to be removed by hand.

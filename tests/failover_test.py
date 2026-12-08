@@ -11,6 +11,8 @@ account in a healthy Region, looks it up through the public entry, and records w
 Region answered and whether the answer was right. Also probes the isolated Region
 directly. Writes failover.json into the results directory.
 
+Needs the role <prefix>-fis-role: deploy with ./deploy.sh --fault-injection-role first.
+
 By default each round first asks the isolated Region directly and makes it run its
 health probe at once, so the entry lookups of that round see a Region that already
 knows whether it is cut off. With --scheduled-probe nothing is forced and the entry

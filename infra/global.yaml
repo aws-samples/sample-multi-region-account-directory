@@ -1,7 +1,7 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: MIT-0
 AWSTemplateFormatVersion: '2010-09-09'
-Description: Account directory sample - global resources (multi-Region HMAC key, Lambda roles, fault-injection role)
+Description: Account directory sample - global resources (multi-Region HMAC key, Lambda roles, optional fault-injection role)
 
 Parameters:
   Prefix:
@@ -11,6 +11,16 @@ Parameters:
     Description: >-
       Name prefix of every resource of this deployment (stacks, roles, functions, table,
       key alias). Use a different prefix to deploy a second copy in the same account.
+  FaultInjectionRole:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      Set to true to create the role that tests/failover_test.py gives to AWS FIS. The
+      role can pause replication of the directory table, so it is not created by default.
+
+Conditions:
+  WithFaultInjectionRole: !Equals [!Ref FaultInjectionRole, 'true']
 
 Resources:
   EmailHmacKey:
@@ -102,15 +112,22 @@ Resources:
 
   FisRole:
     Type: AWS::IAM::Role
+    Condition: WithFaultInjectionRole
     Properties:
       RoleName: !Sub ${Prefix}-fis-role
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement:
+          # Only AWS FIS experiments of this account can assume the role.
           - Effect: Allow
             Principal:
               Service: fis.amazonaws.com
             Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub arn:${AWS::Partition}:fis:*:${AWS::AccountId}:experiment/*
       Policies:
         - PolicyName: pause-directory-replication
           PolicyDocument:
@@ -142,4 +159,5 @@ Outputs:
   DirectoryRoleArn:
     Value: !GetAtt DirectoryRole.Arn
   FisRoleArn:
+    Condition: WithFaultInjectionRole
     Value: !GetAtt FisRole.Arn
