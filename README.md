@@ -102,8 +102,9 @@ reconciliation job has to finish or undo the step (see
 
 **Lookup.** The lookup function reads only the replica of its own Region. A registered
 and an unregistered address both cost one local read, and an unregistered address gets
-a Region derived from its key, so neither the content nor the duration of the answer
-shows whether the address is registered. The price is a short window right after a
+a Region derived from its key, so a single answer looks the same in both cases. This
+makes account enumeration harder but does not prevent it (see
+[Security notes](#security-notes)). The price is a short window right after a
 registration in which another Region's replica does not have the record yet. The app
 covers it by looking the address up once more when a login fails (see
 [Login flow of the app](#login-flow-of-the-app)).
@@ -437,10 +438,20 @@ Security of what you deploy from this sample is shared between AWS and you; see 
   every failed login, no "address already registered" hint in registration or password
   recovery without your own protection, and password checks that take the same time for
   unknown accounts.
+- **What the lookup can still reveal.** These measures slow account enumeration down; they
+  do not prevent it. The answer for an unregistered address is one fixed Region, so a
+  caller who asks again later and gets another Region can conclude that the address has
+  been registered or removed in between, and an answer that does not fit where the owner
+  lives is a hint that the address is not registered. For production, consider
+  delivering the result by e-mail instead, as in a forgot-username flow: return the same
+  message for every address, send the e-mail asynchronously with a sign-in link to the
+  home Region, and limit the rate per destination address as well as per source IP. This
+  sample does not implement that flow.
 - **E-mail addresses.** The table holds an HMAC of the normalized address, the key
   never leaves AWS KMS, and the plain address is neither stored nor logged by the
-  functions. The HMAC is still derived from personal data and is replicated to all three
-  Regions; assess that against the data-protection rules that apply to you. WAF logs
+  functions. The HMAC is pseudonymized personal data, not anonymized data: keep handling
+  it as personal data. It is replicated to all three Regions; assess that against the
+  data-protection rules that apply to you. WAF logs
   redact the `x-lookup-email` header and contain blocked requests only, and request
   sampling is switched off on the web ACL, because sampled requests would show the header.
 - **TLS.** The distribution uses the default `*.cloudfront.net` certificate, for which
